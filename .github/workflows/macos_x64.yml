@@ -337,6 +337,45 @@ jobs:
             fi
           done
 
+      # ============ 封印校验（BUG-202611-01 P1-3）============
+      # 签名包必须"封条完好"：Contents/Resources/ 里只要多出运行时自己写进去的文件
+      # （Python 的 __pycache__/*.pyc 是最常见的一种），codesign 的 seal 就对不上，
+      # 用户侧表现是"打不开 / 启动更慢 / 被 Gatekeeper 终止"，而构建期一切看起来都是绿的 ——
+      # 所以这条必须卡在上传与发版之前，不通过就直接失败这次构建。
+      # 上游修复见 desk 仓 runtime_env/mod.rs 的 pyc_guard_extras（PYTHONPYCACHEPREFIX）+ 一次性执行带 -B。
+      - name: Verify bundle seal (pyc-free + codesign + spctl)
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: |
+          set -eu
+          APP=$(ls -d src-tauri/target/release/bundle/macos/*.app | head -1)
+          echo "====== 校验 $APP ======"
+
+          echo "--- ① 包内不得有运行时写入的 pyc / __pycache__ ---"
+          BAD=$(find "$APP/Contents/Resources" \( -name '__pycache__' -o -name '*.pyc' \) -print | head -20 || true)
+          if [ -n "$BAD" ]; then
+            echo "❌ 签名包内发现 Python 字节码，封印必破："
+            echo "$BAD"
+            echo "   排查方向：运行时目录只读纪律 —— 子进程要带 -B 或 PYTHONPYCACHEPREFIX"
+            exit 1
+          fi
+          echo "✅ 包内无 pyc"
+
+          echo "--- ② codesign 封印校验 ---"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          echo "✅ codesign 通过"
+
+          echo "--- ③ Gatekeeper 评估（spctl）---"
+          SPCTL_FAILED=0
+          SPCTL_OUT=$(spctl --assess --type execute --verbose=4 "$APP" 2>&1) || SPCTL_FAILED=1
+          echo "$SPCTL_OUT"
+          # 只在明确 rejected 时失败：CI 机器上没走通公证票据装订（staple）时 spctl 会给
+          # 无法判定的其它结论，那不该拦住发版；而 rejected 到用户机上就是"应用无法打开"。
+          if [ "$SPCTL_FAILED" = "1" ] && echo "$SPCTL_OUT" | grep -qi "rejected"; then
+            echo "❌ Gatekeeper 判 rejected，这份包到用户机上打不开"
+            exit 1
+          fi
+          echo "✅ spctl 未见 rejected"
+
       - name: Upload DMG
         uses: actions/upload-artifact@v4
         with:
