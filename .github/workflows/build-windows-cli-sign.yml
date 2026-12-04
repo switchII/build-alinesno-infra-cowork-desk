@@ -220,32 +220,41 @@ jobs:
         run: pnpm run tauri build
 
       # ===================== 下载签名工具 =====================
-      - name: Download EVSign CLI (SignClient.exe)
+      - name: Download EVSign CLI (evsign-client.exe)
         shell: bash
         run: |
+          # 官方 CLI 文档：https://wiki.evsign.cn/cli
+          # 用官方 windows-latest 固定链接（当前重定向到 evsign_v3.0.0.exe），
+          # 不再写死带中文文件名的旧 GUI 工具地址，后续官方升级版本无需改 workflow。
           SIGN_TOOL_DIR="C:/evsign-cli"
           mkdir -p "$SIGN_TOOL_DIR"
 
-          # 下载链接中包含中文文件名（自助签名工具_v2.3.3.exe），保存为英文避免编码问题
-          DOWNLOAD_URL="https://down.evsign.cn/software/%E8%87%AA%E5%8A%A9%E7%AD%BE%E5%90%8D%E5%B7%A5%E5%85%B7_v2.3.3.exe"
-          SIGN_CLIENT_PATH="$SIGN_TOOL_DIR/SignClient.exe"
+          DOWNLOAD_URL="https://mc.evsign.cn/evsign-client-cli-windows-latest"
+          SIGN_CLIENT_PATH="$SIGN_TOOL_DIR/evsign-client.exe"
 
-          echo "====== 下载 EVSign 自助签名工具 v2.3.3 ======"
+          echo "====== 下载 EVSign CLI（windows-latest） ======"
           echo "下载地址: $DOWNLOAD_URL"
           echo "保存路径: $SIGN_CLIENT_PATH"
 
-          curl -L -o "$SIGN_CLIENT_PATH" "$DOWNLOAD_URL"
+          # -f：HTTP 错误码直接失败，避免把错误页当 exe 存下来
+          curl -fL -o "$SIGN_CLIENT_PATH" "$DOWNLOAD_URL"
           CURL_EXIT=$?
           if [ $CURL_EXIT -ne 0 ]; then
             echo "❌ 下载失败，curl 退出码: $CURL_EXIT"
             exit 1
           fi
 
-          if [ -f "$SIGN_CLIENT_PATH" ]; then
-            FILE_SIZE=$(du -h "$SIGN_CLIENT_PATH" | cut -f1)
-            echo "✅ 下载完成: $SIGN_CLIENT_PATH ($FILE_SIZE)"
-          else
-            echo "❌ SignClient.exe 下载后不存在"
+          if [ ! -f "$SIGN_CLIENT_PATH" ]; then
+            echo "❌ evsign-client.exe 下载后不存在"
+            exit 1
+          fi
+
+          FILE_SIZE=$(du -h "$SIGN_CLIENT_PATH" | cut -f1)
+          echo "✅ 下载完成: $SIGN_CLIENT_PATH ($FILE_SIZE)"
+
+          # PE 可执行文件必须以 MZ 开头，防止下到 HTML 错误页
+          if [ "$(head -c 2 "$SIGN_CLIENT_PATH")" != "MZ" ]; then
+            echo "❌ 下载内容不是 Windows 可执行文件（未以 MZ 开头）"
             exit 1
           fi
 
@@ -265,10 +274,10 @@ jobs:
           set -e
           SIGN_CLIENT="$SIGN_CLIENT_PATH"
           if [ -z "$SIGN_CLIENT" ]; then
-            SIGN_CLIENT="C:/evsign-cli/SignClient.exe"
+            SIGN_CLIENT="C:/evsign-cli/evsign-client.exe"
           fi
           if [ ! -f "$SIGN_CLIENT" ]; then
-            echo "❌ SignClient.exe 不存在: $SIGN_CLIENT"
+            echo "❌ evsign-client.exe 不存在: $SIGN_CLIENT"
             exit 1
           fi
 
@@ -286,14 +295,18 @@ jobs:
             EXE_SIZE=$(du -h "$EXE_FILE" | cut -f1)
             echo "==> 文件大小: $EXE_SIZE"
 
-            SIGN_OUTPUT=$("$SIGN_CLIENT" "$EXE_FILE" -key "$EV_SIGN_KEY" 2>&1) || true
-            EXIT_CODE=$?
-            echo "------ SignClient 输出 ------"
+            # 用 if 捕获真实退出码：旧写法 `... || true` 后再取 $? 永远是 0，退出码判断形同虚设
+            if SIGN_OUTPUT=$("$SIGN_CLIENT" "$EXE_FILE" -key "$EV_SIGN_KEY" 2>&1); then
+              EXIT_CODE=0
+            else
+              EXIT_CODE=$?
+            fi
+            echo "------ evsign-client 输出 ------"
             echo "$SIGN_OUTPUT"
             echo "------ 退出码: $EXIT_CODE ------"
 
-            # 判断签名是否成功：检查输出中是否包含"签名完成"且退出码为 0
-            if echo "$SIGN_OUTPUT" | grep -q "签名完成" && [ "$EXIT_CODE" -eq 0 ]; then
+            # 官方约定（wiki.evsign.cn/cli）：0=成功，1=签名失败；不再靠匹配「签名完成」文案
+            if [ "$EXIT_CODE" -eq 0 ]; then
               echo "✅ NSIS 签名成功: $(basename "$EXE_FILE")"
               echo "EVSIGN_NSIS_RESULT=SUCCESS" >> "$GITHUB_OUTPUT"
             else
@@ -315,13 +328,16 @@ jobs:
             MSI_SIZE=$(du -h "$MSI_FILE" | cut -f1)
             echo "==> 文件大小: $MSI_SIZE"
 
-            SIGN_OUTPUT=$("$SIGN_CLIENT" "$MSI_FILE" -key "$EV_SIGN_KEY" 2>&1) || true
-            EXIT_CODE=$?
-            echo "------ SignClient 输出 ------"
+            if SIGN_OUTPUT=$("$SIGN_CLIENT" "$MSI_FILE" -key "$EV_SIGN_KEY" 2>&1); then
+              EXIT_CODE=0
+            else
+              EXIT_CODE=$?
+            fi
+            echo "------ evsign-client 输出 ------"
             echo "$SIGN_OUTPUT"
             echo "------ 退出码: $EXIT_CODE ------"
 
-            if echo "$SIGN_OUTPUT" | grep -q "签名完成" && [ "$EXIT_CODE" -eq 0 ]; then
+            if [ "$EXIT_CODE" -eq 0 ]; then
               echo "✅ MSI 签名成功: $(basename "$MSI_FILE")"
               echo "EVSIGN_MSI_RESULT=SUCCESS" >> "$GITHUB_OUTPUT"
             else
