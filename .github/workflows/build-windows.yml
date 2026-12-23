@@ -1,0 +1,273 @@
+name: build windows x64 (Electron + EVSign CLI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '指定要构建的 Git tag（留空则使用最新 tag）'
+        required: false
+        default: ''
+        type: string
+  repository_dispatch:
+    types: [trigger-build]
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Git tag'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  NODE_VERSION: 24
+  SOURCE_DIR: source
+  QINIU_BUCKET: ${{ secrets.QINIU_BUCKET }}
+  QINIU_DOMAIN: ${{ secrets.QINIU_DOMAIN }}
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+
+    steps:
+      - name: Clone source repository and checkout target tag
+        id: clone-tag
+        shell: bash
+        run: |
+          # 源码仓地址一律走 Secrets（开源仓不写内部地址）：新基线仓用 COWORK_ELECTRON_GIT_REPOSITORY_URL，缺省回落 COWORK_GIT_REPOSITORY_URL
+          REPO="${{ secrets.COWORK_ELECTRON_GIT_REPOSITORY_URL }}"
+          if [ -z "$REPO" ]; then
+            REPO="${{ secrets.COWORK_GIT_REPOSITORY_URL }}"
+          fi
+          if [ -z "$REPO" ]; then
+            echo "❌ 未配置源码仓地址：请设置 Secrets COWORK_ELECTRON_GIT_REPOSITORY_URL（或 COWORK_GIT_REPOSITORY_URL）"
+            exit 1
+          fi
+          REPO="${REPO#https://}"
+          REPO="${REPO#http://}"
+          REPO_URL="https://${{ secrets.COWORK_GIT_REPOSITORY_USER }}:${{ secrets.COWORK_GIT_REPOSITORY_PASSWORD }}@${REPO}"
+
+          git clone "$REPO_URL" source
+          cd source
+
+          echo "===> 拉取最新 Tags..."
+          git fetch --tags --force
+
+          if [ -n "${{ inputs.tag }}" ]; then
+            SELECTED_TAG="${{ inputs.tag }}"
+            echo "===> 使用手动输入的 Tag：$SELECTED_TAG"
+          else
+            echo "===> 未输入 Tag，自动获取最新 Tag..."
+            SELECTED_TAG=$(git describe --tags --abbrev=0 2>/dev/null || git rev-list --tags --max-count=1 | xargs git describe --tags 2>/dev/null)
+            if [ -z "$SELECTED_TAG" ]; then
+              echo "❌ 错误：仓库中没有任何 Tag！"
+              exit 1
+            fi
+            echo "===> 自动获取到最新 Tag：$SELECTED_TAG"
+          fi
+
+          git checkout "$SELECTED_TAG"
+          echo "SELECTED_TAG=$SELECTED_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Extract version from tag
+        id: extract-version
+        shell: bash
+        run: |
+          TAG="${{ steps.clone-tag.outputs.SELECTED_TAG }}"
+          VERSION="${TAG#v}"
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "SELECTED_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "Tag = $TAG / 版本号 = $VERSION"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          # 钉 12：pnpm-workspace.yaml 的 allowBuilds 是 pnpm 12 口径，latest 升到新大版本可能再次变更构建脚本配置
+          version: 12
+
+      - name: Install dependencies
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Sync version and verify consistency
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          node scripts/bump-version.mjs "${{ steps.extract-version.outputs.VERSION }}"
+          node scripts/bump-version.mjs --check --expect "$SELECTED_TAG"
+
+      - name: Resolve bundled runtimes fingerprint
+        id: runtimes
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          if command -v sha256sum >/dev/null 2>&1; then
+            FP="$(sha256sum scripts/download-runtimes.sh | cut -c1-16)"
+          else
+            FP="$(shasum -a 256 scripts/download-runtimes.sh | cut -c1-16)"
+          fi
+          echo "==> bundled runtimes fingerprint: $FP"
+          echo "fingerprint=$FP" >> "$GITHUB_OUTPUT"
+
+      - name: Cache bundled runtimes
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SOURCE_DIR }}/runtimes
+          key: runtimes-win-x64-${{ steps.runtimes.outputs.fingerprint }}
+
+      - name: Download bundled runtimes (Windows x64)
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          CACHED_FP="$(cat runtimes/.fingerprint 2>/dev/null || echo none)"
+          if [ "$CACHED_FP" = "${{ steps.runtimes.outputs.fingerprint }}" ]; then
+            echo "==> Using cached runtimes (fingerprint $CACHED_FP matched)"
+          else
+            echo "==> 指纹不匹配（cached=$CACHED_FP），重新下载 bundled runtimes"
+            bash scripts/download-runtimes.sh windows-x64
+          fi
+          ls runtimes/python | head -5
+          ls runtimes/node | head -5
+          ls runtimes/git | head -5
+          ls runtimes/pandoc | head -5
+          ls runtimes/uv | head -5
+
+      - name: Build Electron Windows x64 (NSIS)
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        env:
+          # 签名由下方 EVSign CLI 完成（不使用 pfx 证书自动签名）
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          pnpm run build
+          pnpm exec electron-builder --win nsis --x64 --publish never
+          ls -la release
+
+      # ===================== 下载签名工具 =====================
+      - name: Download EVSign CLI (evsign-client.exe)
+        shell: bash
+        run: |
+          # 官方 CLI 文档：https://wiki.evsign.cn/cli
+          # 用官方 windows-latest 固定链接（当前重定向到 evsign_v3.0.0.exe），
+          # 不再写死带中文文件名的旧 GUI 工具地址，后续官方升级版本无需改 workflow。
+          SIGN_TOOL_DIR="C:/evsign-cli"
+          mkdir -p "$SIGN_TOOL_DIR"
+
+          DOWNLOAD_URL="https://mc.evsign.cn/evsign-client-cli-windows-latest"
+          SIGN_CLIENT_PATH="$SIGN_TOOL_DIR/evsign-client.exe"
+
+          curl -fL -o "$SIGN_CLIENT_PATH" "$DOWNLOAD_URL"
+
+          if [ ! -f "$SIGN_CLIENT_PATH" ]; then
+            echo "❌ evsign-client.exe 下载后不存在"
+            exit 1
+          fi
+          if [ "$(head -c 2 "$SIGN_CLIENT_PATH")" != "MZ" ]; then
+            echo "❌ 下载内容不是 Windows 可执行文件（未以 MZ 开头）"
+            exit 1
+          fi
+
+          echo "$SIGN_TOOL_DIR" >> "$GITHUB_PATH"
+          echo "SIGN_CLIENT_PATH=$SIGN_CLIENT_PATH" >> "$GITHUB_ENV"
+          echo "✅ EVSign CLI 准备就绪: $SIGN_CLIENT_PATH"
+
+      # ===================== 代码签名 (EVSign CLI) =====================
+      - name: Sign NSIS installer (CLI)
+        id: cli-sign
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        env:
+          EV_SIGN_KEY: ${{ secrets.EV_SIGN_KEY }}
+        run: |
+          set -e
+          SIGN_CLIENT="${SIGN_CLIENT_PATH:-C:/evsign-cli/evsign-client.exe}"
+          if [ ! -f "$SIGN_CLIENT" ]; then
+            echo "❌ evsign-client.exe 不存在: $SIGN_CLIENT"
+            exit 1
+          fi
+
+          EXE_FILE=$(ls release/Cowork-${VERSION}-Windows-*.exe 2>/dev/null | head -1)
+          if [ -z "$EXE_FILE" ]; then
+            echo "❌ 未找到 NSIS 安装包（release/Cowork-${VERSION}-Windows-*.exe）"
+            exit 1
+          fi
+
+          echo "==> 签名 NSIS: $(basename "$EXE_FILE")"
+          # 官方约定（wiki.evsign.cn/cli）：0=成功，1=签名失败；用 if 捕获真实退出码
+          if SIGN_OUTPUT=$("$SIGN_CLIENT" "$EXE_FILE" -key "$EV_SIGN_KEY" 2>&1); then
+            EXIT_CODE=0
+          else
+            EXIT_CODE=$?
+          fi
+          echo "------ evsign-client 输出 ------"
+          echo "$SIGN_OUTPUT"
+          echo "------ 退出码: $EXIT_CODE ------"
+
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "❌ NSIS 签名失败！退出码=$EXIT_CODE"
+            exit 1
+          fi
+          echo "EVSIGN_NSIS_RESULT=SUCCESS" >> "$GITHUB_OUTPUT"
+          echo "✅ NSIS 签名成功: $(basename "$EXE_FILE")"
+
+      - name: Refresh latest.yml after signing and verify release
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          # 外部签名改变了安装包字节：重算 latest.yml 的 sha512/size，并删除已失效的
+          # .blockmap（签名后差分更新不可用，electron-updater 走整包下载）
+          node scripts/verify-release.mjs --platform win --refresh
+          cat release/latest.yml
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cowork-${{ env.VERSION }}-Windows-x64-installer
+          path: |
+            ${{ env.SOURCE_DIR }}/release/Cowork-${{ env.VERSION }}-Windows-*.exe
+            ${{ env.SOURCE_DIR }}/release/latest.yml
+
+      # ===================== 七牛云上传 =====================
+      - name: Install qshell (Windows)
+        shell: bash
+        run: |
+          curl -fL https://github.com/qiniu/qshell/releases/download/v2.18.0/qshell-v2.18.0-windows-amd64.zip -o qshell.zip
+          powershell -Command "Expand-Archive qshell.zip -DestinationPath C:\Windows"
+          qshell version
+
+      - name: Upload Windows artifacts to Qiniu
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          qshell account "${{ secrets.QINIU_ACCESS_KEY }}" "${{ secrets.QINIU_SECRET_KEY }}" "github-action"
+          shopt -s nullglob
+          for f in release/Cowork-${VERSION}-Windows-*.exe release/latest.yml release/*.blockmap; do
+            SAVE_NAME="aip-cowork-releases/$(basename "$f")"
+            qshell rput --overwrite "${{ secrets.QINIU_BUCKET }}" "$SAVE_NAME" "$f"
+            echo "✅ 上传成功：https://${{ secrets.QINIU_DOMAIN }}/$SAVE_NAME"
+          done
+      # =====================================================
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.SELECTED_TAG }}
+          # 发布仓（build-*）里不存在源码仓的 tag：指定指向本次构建提交，避免默认分支（旧版）被误打 tag
+          target_commitish: ${{ github.sha }}
+          name: Cowork ${{ env.VERSION }} (Windows x64)
+          draft: true
+          files: |
+            ${{ env.SOURCE_DIR }}/release/Cowork-${{ env.VERSION }}-Windows-*.exe
+            ${{ env.SOURCE_DIR }}/release/latest.yml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

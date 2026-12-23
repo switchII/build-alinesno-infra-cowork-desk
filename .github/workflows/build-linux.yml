@@ -1,0 +1,218 @@
+name: build linux x64 (Electron AppImage + deb)
+
+# Linux x64（AppImage + deb）构建。本次迁移新增的正式交付平台（旧 Tauri 版本未交付 Linux）。
+# 由 build-all.yml 串行调用（Windows x64 -> macOS arm64 -> Linux x64），也可单独手动触发。
+# 运行环境：优先 X11；Wayland 需 XWayland（详见 docs/release.md 平台说明）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '指定要构建的 Git tag（留空则使用最新 tag）'
+        required: false
+        default: ''
+        type: string
+  repository_dispatch:
+    types: [trigger-build]
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Git tag'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  NODE_VERSION: 24
+  SOURCE_DIR: source
+  QINIU_BUCKET: ${{ secrets.QINIU_BUCKET }}
+  QINIU_DOMAIN: ${{ secrets.QINIU_DOMAIN }}
+
+jobs:
+  build-linux:
+    name: Build Linux x64
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clone source repository and checkout target tag
+        id: clone-tag
+        shell: bash
+        run: |
+          # 源码仓地址一律走 Secrets（开源仓不写内部地址）：新基线仓用 COWORK_ELECTRON_GIT_REPOSITORY_URL，缺省回落 COWORK_GIT_REPOSITORY_URL
+          REPO="${{ secrets.COWORK_ELECTRON_GIT_REPOSITORY_URL }}"
+          if [ -z "$REPO" ]; then
+            REPO="${{ secrets.COWORK_GIT_REPOSITORY_URL }}"
+          fi
+          if [ -z "$REPO" ]; then
+            echo "❌ 未配置源码仓地址：请设置 Secrets COWORK_ELECTRON_GIT_REPOSITORY_URL（或 COWORK_GIT_REPOSITORY_URL）"
+            exit 1
+          fi
+          REPO="${REPO#https://}"
+          REPO="${REPO#http://}"
+          REPO_URL="https://${{ secrets.COWORK_GIT_REPOSITORY_USER }}:${{ secrets.COWORK_GIT_REPOSITORY_PASSWORD }}@${REPO}"
+
+          git clone "$REPO_URL" source
+          cd source
+
+          echo "===> 拉取最新 Tags..."
+          git fetch --tags --force
+
+          if [ -n "${{ inputs.tag }}" ]; then
+            SELECTED_TAG="${{ inputs.tag }}"
+            echo "===> 使用手动输入的 Tag：$SELECTED_TAG"
+          else
+            echo "===> 未输入 Tag，自动获取最新 Tag..."
+            SELECTED_TAG=$(git describe --tags --abbrev=0 2>/dev/null || git rev-list --tags --max-count=1 | xargs git describe --tags 2>/dev/null)
+            if [ -z "$SELECTED_TAG" ]; then
+              echo "❌ 错误：仓库中没有任何 Tag！"
+              exit 1
+            fi
+            echo "===> 自动获取到最新 Tag：$SELECTED_TAG"
+          fi
+
+          git checkout "$SELECTED_TAG"
+          echo "SELECTED_TAG=$SELECTED_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Extract version from tag
+        id: extract-version
+        shell: bash
+        run: |
+          TAG="${{ steps.clone-tag.outputs.SELECTED_TAG }}"
+          VERSION="${TAG#v}"
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "SELECTED_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "Tag = $TAG / 版本号 = $VERSION"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          # 钉 12：pnpm-workspace.yaml 的 allowBuilds 是 pnpm 12 口径，latest 升到新大版本可能再次变更构建脚本配置
+          version: 12
+
+      - name: Install dependencies
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Sync version and verify consistency
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          node scripts/bump-version.mjs "${{ steps.extract-version.outputs.VERSION }}"
+          node scripts/bump-version.mjs --check --expect "$SELECTED_TAG"
+
+      - name: Resolve bundled runtimes fingerprint
+        id: runtimes
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          FP="$(sha256sum scripts/download-runtimes.sh | cut -c1-16)"
+          echo "==> bundled runtimes fingerprint: $FP"
+          echo "fingerprint=$FP" >> "$GITHUB_OUTPUT"
+
+      - name: Cache bundled runtimes
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SOURCE_DIR }}/runtimes
+          key: runtimes-linux-x64-${{ steps.runtimes.outputs.fingerprint }}
+          # 禁止部分命中：命中到别的指纹的缓存，等于把不匹配的运行时打进安装包
+          restore-keys: ""
+
+      - name: Download bundled runtimes (Linux x64)
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          chmod +x scripts/download-runtimes.sh
+          CACHED_FP="$(cat runtimes/.fingerprint 2>/dev/null || echo none)"
+          if [ "$CACHED_FP" = "${{ steps.runtimes.outputs.fingerprint }}" ]; then
+            echo "==> Using cached runtimes (fingerprint $CACHED_FP matched)"
+          else
+            echo "==> 指纹不匹配（cached=$CACHED_FP），重新下载 bundled runtimes"
+            bash scripts/download-runtimes.sh linux-x64
+          fi
+          echo "=== Bundled runtimes ==="
+          ls runtimes/python/bin/ | head -5
+          ls runtimes/node/bin/ | head -5
+          ls runtimes/git/ 2>/dev/null | head -5 || echo "(Linux 无内置 git，使用系统 git)"
+          ls runtimes/pandoc/bin/ | head -5
+          ls runtimes/uv/ | head -5
+
+      - name: Build Electron Linux x64 (AppImage + deb)
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        env:
+          # Linux 构建不做代码签名
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          pnpm run build
+          pnpm exec electron-builder --linux AppImage deb --x64 --publish never
+          ls -la release
+
+      - name: Verify release metadata
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          cat release/latest-linux.yml
+          node scripts/verify-release.mjs --platform linux
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cowork-${{ env.VERSION }}-Linux-x64
+          path: |
+            ${{ env.SOURCE_DIR }}/release/Cowork-${{ env.VERSION }}-Linux-x64.AppImage
+            ${{ env.SOURCE_DIR }}/release/Cowork-${{ env.VERSION }}-Linux-x64.deb
+            ${{ env.SOURCE_DIR }}/release/latest-linux.yml
+
+      # ===================== 七牛云上传 =====================
+      - name: Install qshell (Linux)
+        shell: bash
+        run: |
+          curl -fL https://github.com/qiniu/qshell/releases/download/v2.18.0/qshell-v2.18.0-linux-amd64.tar.gz -o qshell.tar.gz
+          mkdir -p /tmp/qshell-bin
+          tar -xzf qshell.tar.gz -C /tmp/qshell-bin
+          QSHELL_BIN="$(find /tmp/qshell-bin -maxdepth 2 -type f -name qshell | head -1)"
+          if [ -z "$QSHELL_BIN" ]; then
+            echo "❌ 未找到 qshell 可执行文件"
+            exit 1
+          fi
+          chmod +x "$QSHELL_BIN"
+          sudo mv "$QSHELL_BIN" /usr/local/bin/qshell
+          qshell version
+
+      - name: Upload Linux artifacts to Qiniu
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          qshell account "${{ secrets.QINIU_ACCESS_KEY }}" "${{ secrets.QINIU_SECRET_KEY }}" "github-action"
+          shopt -s nullglob
+          for f in release/Cowork-${VERSION}-Linux-x64.AppImage release/Cowork-${VERSION}-Linux-x64.deb release/latest-linux.yml release/*.blockmap; do
+            SAVE_NAME="aip-cowork-releases/$(basename "$f")"
+            qshell rput --overwrite "${{ secrets.QINIU_BUCKET }}" "$SAVE_NAME" "$f"
+            echo "✅ 上传成功：https://${{ secrets.QINIU_DOMAIN }}/$SAVE_NAME"
+          done
+      # =====================================================
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.SELECTED_TAG }}
+          # 发布仓（build-*）里不存在源码仓的 tag：指定指向本次构建提交，避免默认分支（旧版）被误打 tag
+          target_commitish: ${{ github.sha }}
+          name: Cowork ${{ env.VERSION }} (Linux x64)
+          draft: true
+          files: |
+            ${{ env.SOURCE_DIR }}/release/Cowork-${{ env.VERSION }}-Linux-x64.AppImage
+            ${{ env.SOURCE_DIR }}/release/Cowork-${{ env.VERSION }}-Linux-x64.deb
+            ${{ env.SOURCE_DIR }}/release/latest-linux.yml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

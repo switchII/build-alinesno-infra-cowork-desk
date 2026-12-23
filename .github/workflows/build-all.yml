@@ -1,10 +1,15 @@
-name: Build All Platforms
+name: Build All Platforms (Electron)
 
-# 多平台串行编排：通过 needs 保证各平台严格顺序构建
-# 避免并行触发 latest.json 导致的竞态覆盖问题
+# 多平台串行编排（WP11-07）：
+#   gate（契约对齐 / check-no-tauri / typecheck / 全量 vitest）
+#     → Windows x64（NSIS + EVSign CLI 签名）
+#     → macOS arm64（dmg + zip，Developer ID 签名 + 公证）
+#     → Linux x64（AppImage + deb）
+# electron-builder 会为每个平台各自生成并上传 latest.yml / latest-mac.yml / latest-linux.yml，
+# 串行执行避免 latest*.yml 与七牛上传的竞态覆盖。
+# 平台矩阵：macOS Intel x64 不再支持（旧 macos_x64.yml 已移除）。
 #
 # 触发方式：手动触发，输入 tag（留空自动最新）
-# 执行顺序：macOS ARM64 → macOS x64 → Windows (CLI Sign)
 
 on:
   workflow_dispatch:
@@ -14,36 +19,135 @@ on:
         required: false
         default: ''
         type: string
+  repository_dispatch:
+    types: [trigger-build]
 
 permissions:
   contents: write
   actions: read
 
-jobs:
+env:
+  NODE_VERSION: 24
+  SOURCE_DIR: source
 
-  # 第三步：Windows x64（等 x64 完成后）
+jobs:
+  # 门禁：三端构建前的必过检查
+  gate:
+    name: Gate (contract / no-tauri / typecheck / test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone source repository and checkout target tag
+        id: clone-tag
+        shell: bash
+        run: |
+          # 源码仓地址一律走 Secrets（开源仓不写内部地址）：新基线仓用 COWORK_ELECTRON_GIT_REPOSITORY_URL，缺省回落 COWORK_GIT_REPOSITORY_URL
+          REPO="${{ secrets.COWORK_ELECTRON_GIT_REPOSITORY_URL }}"
+          if [ -z "$REPO" ]; then
+            REPO="${{ secrets.COWORK_GIT_REPOSITORY_URL }}"
+          fi
+          if [ -z "$REPO" ]; then
+            echo "❌ 未配置源码仓地址：请设置 Secrets COWORK_ELECTRON_GIT_REPOSITORY_URL（或 COWORK_GIT_REPOSITORY_URL）"
+            exit 1
+          fi
+          REPO="${REPO#https://}"
+          REPO="${REPO#http://}"
+          REPO_URL="https://${{ secrets.COWORK_GIT_REPOSITORY_USER }}:${{ secrets.COWORK_GIT_REPOSITORY_PASSWORD }}@${REPO}"
+
+          git clone "$REPO_URL" source
+          cd source
+
+          git fetch --tags --force
+
+          if [ -n "${{ inputs.tag }}" ]; then
+            SELECTED_TAG="${{ inputs.tag }}"
+          else
+            SELECTED_TAG=$(git describe --tags --abbrev=0 2>/dev/null || git rev-list --tags --max-count=1 | xargs git describe --tags 2>/dev/null)
+            if [ -z "$SELECTED_TAG" ]; then
+              echo "❌ 错误：仓库中没有任何 Tag！"
+              exit 1
+            fi
+          fi
+
+          git checkout "$SELECTED_TAG"
+          echo "===> 最终使用的 Tag：$SELECTED_TAG"
+          echo "SELECTED_TAG=$SELECTED_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Extract version from tag
+        id: extract-version
+        shell: bash
+        run: |
+          TAG="${{ steps.clone-tag.outputs.SELECTED_TAG }}"
+          VERSION="${TAG#v}"
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "SELECTED_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "Tag = $TAG / 版本号 = $VERSION"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          # 钉 12：pnpm-workspace.yaml 的 allowBuilds 是 pnpm 12 口径，latest 升到新大版本可能再次变更构建脚本配置
+          version: 12
+
+      - name: Install dependencies
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Sync version and verify consistency
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          node scripts/bump-version.mjs "${{ steps.extract-version.outputs.VERSION }}"
+          node scripts/bump-version.mjs --check --expect "$SELECTED_TAG"
+
+      - name: Gate - no @tauri-apps / Tauri 归零
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: node scripts/check-no-tauri.mjs
+
+      - name: Gate - contract alignment (契约对齐)
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: pnpm exec vitest run src/test/contract
+
+      - name: Gate - typecheck
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: pnpm run typecheck
+
+      - name: Gate - full vitest
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: pnpm test
+
+      - name: Gate - mock mobile client (WP13-09 / test:mobile)
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: pnpm run test:mobile
+
+  # 第一步：Windows x64
   windows:
     name: Windows x64
-    needs: macos-x64
-    uses: ./.github/workflows/build-windows-cli-sign.yml
+    needs: gate
+    uses: ./.github/workflows/build-windows.yml
     with:
       tag: ${{ inputs.tag }}
     secrets: inherit
-    
-  # 第一步：macOS ARM64
+
+  # 第二步：macOS arm64（仅 Apple Silicon，不构建 Intel x64）
   macos-arm64:
     name: macOS ARM64
+    needs: windows
     uses: ./.github/workflows/build-macos-arm64.yml
     with:
       tag: ${{ inputs.tag }}
     secrets: inherit
 
-  # 第二步：macOS x64（等 ARM64 完成后）
-  macos-x64:
-    name: macOS x64
+  # 第三步：Linux x64（本次新增正式交付）
+  linux:
+    name: Linux x64
     needs: macos-arm64
-    uses: ./.github/workflows/macos_x64.yml
+    uses: ./.github/workflows/build-linux.yml
     with:
       tag: ${{ inputs.tag }}
     secrets: inherit
-

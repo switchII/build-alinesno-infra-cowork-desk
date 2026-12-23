@@ -1,0 +1,404 @@
+name: build windows x64 (CLI Sign · 厂家 Logo 版)
+
+# 迁移自旧仓库 alinesno-infra-cowork-desk/.github/workflows/build-windows-cli-sign-icon-person.yml（Tauri 2 版）：
+#   - 触发/入参与旧版保持一致：tag / brand（厂家标识）/ logo_url（厂家 Logo 直链）；
+#   - 与标准构建（build-windows.yml）的差异：
+#       1. brand 非空时产品名改为 Cowork-<brand>（exe/快捷方式/控制面板），安装包文件名补上 -<brand>；
+#          仅允许字母数字，不写进 package.json 版本（electron-builder.yml 的 appId/productName 保持不动，
+#          统一的版本校验 bump-version.mjs 仍然先跑并通过）；
+#       2. logo_url 非空时下载厂家 Logo（先补成正方形再生成多尺寸 ico/png），替换
+#          build/icon.ico、build/icon.png、build/icons/512x512.png、public/logo.png、public/favicon.png
+#          （对应旧版 `pnpm run tauri icon` 替换 src-tauri/icons 全套图标；exe/安装包/托盘/窗口图标都跟着换）；
+#       3. EVSign CLI 外部签名后重算 latest.yml（`verify-release --refresh`），与标准构建一致；
+#       4. 品牌包只上传 Actions artifact 与 GitHub 草稿 Release，不推七牛更新源（避免覆盖标准版 latest.yml）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '指定要构建的 Git tag（留空则使用最新 tag）'
+        required: false
+        default: ''
+        type: string
+      brand:
+        description: '厂家标识（英文/数字/英文+数字，如 ACME、1001、acme01）：写进产品名与安装包文件名，如 Cowork-ACME-5.5.5-ACME-Windows-x64.exe'
+        required: false
+        default: ''
+        type: string
+      logo_url:
+        description: '厂家 Logo 的 PNG 直链（正方形、建议 ≥1024x1024、透明底）：下载后替换 build 图标与 public 托盘图标；留空则沿用仓库自带图标'
+        required: false
+        default: ''
+        type: string
+  repository_dispatch:
+    types: [trigger-build]
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Git tag'
+        required: false
+        default: ''
+        type: string
+      brand:
+        description: '厂家标识（英文/数字/英文+数字）'
+        required: false
+        default: ''
+        type: string
+      logo_url:
+        description: '厂家 Logo 的 PNG 直链'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  NODE_VERSION: 24
+  SOURCE_DIR: source
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (Brand)
+    runs-on: windows-latest
+
+    steps:
+      - name: Clone source repository and checkout target tag
+        id: clone-tag
+        shell: bash
+        run: |
+          # 源码仓地址一律走 Secrets（开源仓不写内部地址）：新基线仓用 COWORK_ELECTRON_GIT_REPOSITORY_URL，缺省回落 COWORK_GIT_REPOSITORY_URL
+          REPO="${{ secrets.COWORK_ELECTRON_GIT_REPOSITORY_URL }}"
+          if [ -z "$REPO" ]; then
+            REPO="${{ secrets.COWORK_GIT_REPOSITORY_URL }}"
+          fi
+          if [ -z "$REPO" ]; then
+            echo "❌ 未配置源码仓地址：请设置 Secrets COWORK_ELECTRON_GIT_REPOSITORY_URL（或 COWORK_GIT_REPOSITORY_URL）"
+            exit 1
+          fi
+          REPO="${REPO#https://}"
+          REPO="${REPO#http://}"
+          REPO_URL="https://${{ secrets.COWORK_GIT_REPOSITORY_USER }}:${{ secrets.COWORK_GIT_REPOSITORY_PASSWORD }}@${REPO}"
+
+          git clone "$REPO_URL" source
+          cd source
+
+          echo "===> 拉取最新 Tags..."
+          git fetch --tags --force
+
+          if [ -n "${{ inputs.tag }}" ]; then
+            SELECTED_TAG="${{ inputs.tag }}"
+            echo "===> 使用手动输入的 Tag：$SELECTED_TAG"
+          else
+            echo "===> 未输入 Tag，自动获取最新 Tag..."
+            SELECTED_TAG=$(git describe --tags --abbrev=0 2>/dev/null || git rev-list --tags --max-count=1 | xargs git describe --tags 2>/dev/null)
+            if [ -z "$SELECTED_TAG" ]; then
+              echo "❌ 错误：仓库中没有任何 Tag！"
+              exit 1
+            fi
+            echo "===> 自动获取到最新 Tag：$SELECTED_TAG"
+          fi
+
+          git checkout "$SELECTED_TAG"
+          echo "SELECTED_TAG=$SELECTED_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Extract version and brand from inputs
+        id: extract-version
+        shell: bash
+        env:
+          BRAND_INPUT: ${{ inputs.brand }}
+        run: |
+          TAG="${{ steps.clone-tag.outputs.SELECTED_TAG }}"
+          VERSION="${TAG#v}"
+
+          # 厂家标识只作用于「产品名 + 安装包文件名」，不写进 package.json 的 version：
+          # 版本号唯一真源仍是 package.json（bump-version.mjs 校验），产品名通过 electron-builder CLI 覆盖。
+          BRAND="${BRAND_INPUT:-}"
+          if [ -n "$BRAND" ] && ! printf '%s' "$BRAND" | grep -Eq '^[A-Za-z0-9]+$'; then
+            echo "❌ brand 只能包含英文字母和数字（收到：$BRAND）"
+            exit 1
+          fi
+          LABEL="$VERSION"
+          PKG_NAME="Cowork"
+          ARTIFACT_STEM="Cowork-${VERSION}-Windows-x64"
+          if [ -n "$BRAND" ]; then
+            LABEL="${VERSION}-${BRAND}"
+            PKG_NAME="Cowork-${BRAND}"
+            ARTIFACT_STEM="Cowork-${VERSION}-${BRAND}-Windows-x64"
+          fi
+
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "SELECTED_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "BRAND=$BRAND" >> "$GITHUB_ENV"
+          echo "LABEL=$LABEL" >> "$GITHUB_ENV"
+          echo "PKG_NAME=$PKG_NAME" >> "$GITHUB_ENV"
+          echo "ARTIFACT_STEM=$ARTIFACT_STEM" >> "$GITHUB_ENV"
+
+          echo "✅ 最终版本信息："
+          echo "Tag = $TAG"
+          echo "版本号 = $VERSION"
+          echo "厂家标识 = ${BRAND:-（未指定）}"
+          echo "产品名 = $PKG_NAME"
+          echo "文件名标签 = $LABEL"
+          echo "安装包前缀 = $ARTIFACT_STEM"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          # 钉 12：pnpm-workspace.yaml 的 allowBuilds 是 pnpm 12 口径，latest 升到新大版本可能再次变更构建脚本配置
+          version: 12
+
+      - name: Install dependencies
+        working-directory: ${{ env.SOURCE_DIR }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Sync version and verify consistency
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          node scripts/bump-version.mjs "${{ steps.extract-version.outputs.VERSION }}"
+          node scripts/bump-version.mjs --check --expect "$SELECTED_TAG"
+
+      - name: 下载厂家 Logo 并替换整套图标（含 exe/安装包/托盘图标）
+        id: brand-icon
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        env:
+          LOGO_URL: ${{ inputs.logo_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${LOGO_URL}" ]; then
+            echo "==> 未传 logo_url，沿用仓库自带图标"
+            exit 0
+          fi
+
+          echo "==> 下载 Logo: $LOGO_URL"
+          curl -fsSL --retry 3 --retry-delay 2 -o vendor-logo.png "$LOGO_URL"
+
+          # electron-builder（Windows NSIS）的图标来源是 build/icon.ico（exe 与安装包），
+          # 另同步 build/icon.png、build/icons/512x512.png（Linux 图标源保持同套）与
+          # public/logo.png、public/favicon.png（托盘/窗口 favicon，vite 会复制到 dist）。
+          # 厂家给的 logo 多半是矩形：先补成正方形（边长取长边、原图居中、底色取左上角像素，
+          # 带透明通道的 logo 底色也是透明的），统一缩到 1024 再导出多尺寸 ico。
+          python -m pip install --quiet --disable-pip-version-check pillow
+          python - <<'PY'
+          from PIL import Image
+
+          im = Image.open("vendor-logo.png").convert("RGBA")
+          w, h = im.size
+          side = max(w, h)
+          bg = im.getpixel((0, 0))
+          canvas = Image.new("RGBA", (side, side), bg)
+          canvas.paste(im, ((side - w) // 2, (side - h) // 2), im)
+          square = canvas.resize((1024, 1024), Image.LANCZOS)
+
+          ico_sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
+          square.save("build/icon.ico", format="ICO", sizes=ico_sizes)
+
+          icon_512 = square.resize((512, 512), Image.LANCZOS)
+          icon_512.save("build/icon.png", "PNG")
+          icon_512.save("build/icons/512x512.png", "PNG")
+          icon_512.save("public/logo.png", "PNG")
+          square.resize((64, 64), Image.LANCZOS).save("public/favicon.png", "PNG")
+          print(f"logo {w}x{h} -> 1024x1024 (bg={bg}) -> build/icon.ico + build/icon.png + public/logo.png + public/favicon.png")
+          PY
+
+          rm -f vendor-logo.png
+          ls -l build/icon.ico build/icon.png build/icons/512x512.png public/logo.png public/favicon.png
+
+      - name: Patch installer hooks for brand executable
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        env:
+          PKG_NAME: ${{ env.PKG_NAME }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BRAND:-}" ]; then
+            echo "==> 未传 brand，安装/卸载钩子保持原样"
+            exit 0
+          fi
+          # 产品名带厂家标识后 exe 变成 Cowork-<brand>.exe，安装前结束旧进程的命令要同时覆盖它
+          if grep -q "taskkill /IM ${PKG_NAME}.exe /F" build/installer.nsh; then
+            echo "==> 安装钩子已包含 ${PKG_NAME}.exe 结束规则"
+            exit 0
+          fi
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          pkg = os.environ["PKG_NAME"]
+          hook = Path("build/installer.nsh")
+          text = hook.read_text(encoding="utf-8")
+          marker = "  nsExec::ExecToStack 'taskkill /IM Cowork.exe /F'"
+          if marker not in text:
+              raise SystemExit("installer.nsh 缺少预期的 taskkill 行，无法追加品牌可执行文件结束规则")
+          addition = marker + f"\n  nsExec::ExecToStack 'taskkill /IM {pkg}.exe /F'"
+          hook.write_text(text.replace(marker, addition, 1), encoding="utf-8")
+          print(f"==> installer.nsh 追加结束进程: {pkg}.exe")
+          PY
+          grep -n "taskkill" build/installer.nsh
+
+      - name: Resolve bundled runtimes fingerprint
+        id: runtimes
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          if command -v sha256sum >/dev/null 2>&1; then
+            FP="$(sha256sum scripts/download-runtimes.sh | cut -c1-16)"
+          else
+            FP="$(shasum -a 256 scripts/download-runtimes.sh | cut -c1-16)"
+          fi
+          echo "==> bundled runtimes fingerprint: $FP"
+          echo "fingerprint=$FP" >> "$GITHUB_OUTPUT"
+
+      - name: Cache bundled runtimes
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SOURCE_DIR }}/runtimes
+          key: runtimes-win-x64-${{ steps.runtimes.outputs.fingerprint }}
+
+      - name: Download bundled runtimes (Windows x64)
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          CACHED_FP="$(cat runtimes/.fingerprint 2>/dev/null || echo none)"
+          if [ "$CACHED_FP" = "${{ steps.runtimes.outputs.fingerprint }}" ]; then
+            echo "==> Using cached runtimes (fingerprint $CACHED_FP matched)"
+          else
+            echo "==> 指纹不匹配（cached=$CACHED_FP），重新下载 bundled runtimes"
+            bash scripts/download-runtimes.sh windows-x64
+          fi
+          ls runtimes/python | head -5
+          ls runtimes/node | head -5
+          ls runtimes/git | head -5
+          ls runtimes/pandoc | head -5
+          ls runtimes/uv | head -5
+
+      - name: Build Electron Windows x64 (NSIS · brand overrides)
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        env:
+          # 签名由下方 EVSign CLI 完成（不使用 pfx 证书自动签名）
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          PKG_NAME: ${{ env.PKG_NAME }}
+          ARTIFACT_STEM: ${{ env.ARTIFACT_STEM }}
+        run: |
+          pnpm run build
+          # 产品名/可执行文件名/快捷方式/控制面板显示名随厂家标识变化；
+          # artifactName 用「安装包前缀.${ext}」固定成 Cowork-<version>[-<brand>]-Windows-x64.exe，
+          # 与下方签名、verify-release --refresh、上传路径保持同一份文件名来源。
+          pnpm exec electron-builder --win nsis --x64 --publish never \
+            -c.productName="${PKG_NAME}" \
+            -c.win.executableName="${PKG_NAME}" \
+            -c.win.artifactName="${ARTIFACT_STEM}.\${ext}" \
+            -c.nsis.shortcutName="${PKG_NAME}" \
+            -c.nsis.uninstallDisplayName="${PKG_NAME}"
+          ls -la release
+
+      # ===================== 下载签名工具 =====================
+      - name: Download EVSign CLI (evsign-client.exe)
+        shell: bash
+        run: |
+          # 官方 CLI 文档：https://wiki.evsign.cn/cli
+          # 用官方 windows-latest 固定链接（当前重定向到 evsign_v3.0.0.exe），
+          # 不再写死带中文文件名的旧 GUI 工具地址，后续官方升级版本无需改 workflow。
+          SIGN_TOOL_DIR="C:/evsign-cli"
+          mkdir -p "$SIGN_TOOL_DIR"
+
+          DOWNLOAD_URL="https://mc.evsign.cn/evsign-client-cli-windows-latest"
+          SIGN_CLIENT_PATH="$SIGN_TOOL_DIR/evsign-client.exe"
+
+          curl -fL -o "$SIGN_CLIENT_PATH" "$DOWNLOAD_URL"
+
+          if [ ! -f "$SIGN_CLIENT_PATH" ]; then
+            echo "❌ evsign-client.exe 下载后不存在"
+            exit 1
+          fi
+          if [ "$(head -c 2 "$SIGN_CLIENT_PATH")" != "MZ" ]; then
+            echo "❌ 下载内容不是 Windows 可执行文件（未以 MZ 开头）"
+            exit 1
+          fi
+
+          echo "$SIGN_TOOL_DIR" >> "$GITHUB_PATH"
+          echo "SIGN_CLIENT_PATH=$SIGN_CLIENT_PATH" >> "$GITHUB_ENV"
+          echo "✅ EVSign CLI 准备就绪: $SIGN_CLIENT_PATH"
+
+      # ===================== 代码签名 (EVSign CLI) =====================
+      - name: Sign NSIS installer (CLI)
+        id: cli-sign
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        env:
+          EV_SIGN_KEY: ${{ secrets.EV_SIGN_KEY }}
+          ARTIFACT_STEM: ${{ env.ARTIFACT_STEM }}
+        run: |
+          set -e
+          SIGN_CLIENT="${SIGN_CLIENT_PATH:-C:/evsign-cli/evsign-client.exe}"
+          if [ ! -f "$SIGN_CLIENT" ]; then
+            echo "❌ evsign-client.exe 不存在: $SIGN_CLIENT"
+            exit 1
+          fi
+
+          EXE_FILE="release/${ARTIFACT_STEM}.exe"
+          if [ ! -f "$EXE_FILE" ]; then
+            echo "❌ 未找到 NSIS 安装包（release/${ARTIFACT_STEM}.exe）"
+            ls -la release || true
+            exit 1
+          fi
+
+          echo "==> 签名 NSIS: $(basename "$EXE_FILE")"
+          # 官方约定（wiki.evsign.cn/cli）：0=成功，1=签名失败；用 if 捕获真实退出码
+          if SIGN_OUTPUT=$("$SIGN_CLIENT" "$EXE_FILE" -key "$EV_SIGN_KEY" 2>&1); then
+            EXIT_CODE=0
+          else
+            EXIT_CODE=$?
+          fi
+          echo "------ evsign-client 输出 ------"
+          echo "$SIGN_OUTPUT"
+          echo "------ 退出码: $EXIT_CODE ------"
+
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "❌ NSIS 签名失败！退出码=$EXIT_CODE"
+            exit 1
+          fi
+          echo "EVSIGN_NSIS_RESULT=SUCCESS" >> "$GITHUB_OUTPUT"
+          echo "✅ NSIS 签名成功: $(basename "$EXE_FILE")"
+
+      - name: Refresh latest.yml after signing and verify release
+        working-directory: ${{ env.SOURCE_DIR }}
+        shell: bash
+        run: |
+          # 外部签名改变了安装包字节：重算 latest.yml 的 sha512/size，并删除已失效的 .blockmap
+          # （签名后差分更新不可用，electron-updater 走整包下载）
+          node scripts/verify-release.mjs --platform win --refresh
+          cat release/latest.yml
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PKG_NAME }}-${{ env.LABEL }}-Windows-x64-installer
+          path: |
+            ${{ env.SOURCE_DIR }}/release/${{ env.ARTIFACT_STEM }}.exe
+            ${{ env.SOURCE_DIR }}/release/latest.yml
+
+      # 品牌包不推七牛公共更新源：避免品牌安装包与其 latest.yml 覆盖标准版的更新下载目录。
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.SELECTED_TAG }}
+          # 发布仓（build-*）里不存在源码仓的 tag：指定指向本次构建提交，避免默认分支（旧版）被误打 tag
+          target_commitish: ${{ github.sha }}
+          name: ${{ env.PKG_NAME }} ${{ env.LABEL }} (Windows x64)
+          draft: true
+          files: |
+            ${{ env.SOURCE_DIR }}/release/${{ env.ARTIFACT_STEM }}.exe
+            ${{ env.SOURCE_DIR }}/release/latest.yml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
