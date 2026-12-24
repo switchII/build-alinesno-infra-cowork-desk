@@ -7,6 +7,10 @@ name: build macos arm64 (Electron + notarize)
 # 运行器可选（runner 输入）：
 #   github-hosted（默认）= GitHub 托管 macos-15；容量紧张时会排队超时被取消
 #   self-hosted          = 本机自托管 Mac（标准标签 self-hosted / macOS / ARM64，见仓库 Settings → Actions → Runners）
+#
+# 工具链要求：mac.icon 是 Icon Composer 包（build/icon.icon），electron-builder 26 会调 `actool`
+# 编译出 Assets.car + Icon.icns，需要 Xcode 26+（actool >= 26）；前置步骤会先校验，不满足直接报错。
+# 自托管 Mac 已装 Xcode 27（actool 27.3）；GitHub 托管 macos-15 若默认 Xcode < 26 需先 `xcode-select`。
 
 on:
   workflow_dispatch:
@@ -130,6 +134,24 @@ jobs:
         run: |
           node scripts/bump-version.mjs "${{ steps.extract-version.outputs.VERSION }}"
           node scripts/bump-version.mjs --check --expect "$SELECTED_TAG"
+
+      - name: Preflight - Xcode 26+ actool for Icon Composer
+        shell: bash
+        run: |
+          # build/icon.icon 是 Icon Composer 包（macOS 26 Tahoe 起的新图标格式，系统自带 squircle 蒙版，
+          # 不再出现旧 .icns 被「收监」的灰底 padding），electron-builder 26 需要 actool >= 26 来编译它。
+          AT_V=$(actool --version 2>/dev/null | python3 -c "import sys,plistlib; print(plistlib.loads(sys.stdin.buffer.read())['com.apple.actool.version']['short-bundle-version'])" 2>/dev/null || echo unknown)
+          echo "actool = $AT_V (PATH: $(command -v actool || echo none))"
+          AT_MAJOR="${AT_V%%.*}"
+          case "$AT_MAJOR" in
+            ''|*[!0-9]*) echo "❌ 无法识别 actool 版本：$AT_V"; exit 1 ;;
+          esac
+          if [ "$AT_MAJOR" -lt 26 ]; then
+            echo "❌ actool 版本过低（需 >= 26，实际 $AT_V）：build/icon.icon 需要 Xcode 26+"
+            echo "   GitHub 托管 runner 可先装 Xcode 26 并 sudo xcode-select -s /Applications/Xcode_26.app，或改用 runner=self-hosted"
+            exit 1
+          fi
+          echo "✅ actool 满足 Icon Composer 要求（$AT_V）"
 
       - name: Resolve bundled runtimes fingerprint
         id: runtimes
