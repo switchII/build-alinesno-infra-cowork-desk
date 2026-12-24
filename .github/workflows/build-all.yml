@@ -9,7 +9,10 @@ name: Build All Platforms (Electron)
 # 串行执行避免 latest*.yml 与七牛上传的竞态覆盖。
 # 平台矩阵：macOS Intel x64 不再支持（旧 macos_x64.yml 已移除）。
 #
-# 触发方式：手动触发，输入 tag（留空自动最新）
+# 触发方式：手动触发，输入 tag（留空自动最新）+ 勾选要构建的平台（默认全选）
+# 平台开关：workflow_dispatch 没有多选组，用三个 boolean 复选框替代；
+#   repository_dispatch 不传 inputs 时按「全选」兜底，保持原有行为。
+#   若某个平台 runner 不可用（如 macOS runner 额度不足），取消勾选即可跳过后面的串行构建。
 
 on:
   workflow_dispatch:
@@ -19,6 +22,21 @@ on:
         required: false
         default: ''
         type: string
+      build_windows:
+        description: '构建 Windows x64（NSIS + EVSign）'
+        required: false
+        default: true
+        type: boolean
+      build_macos:
+        description: '构建 macOS ARM64（dmg + zip + 公证）'
+        required: false
+        default: true
+        type: boolean
+      build_linux:
+        description: '构建 Linux x64（AppImage + deb）'
+        required: false
+        default: true
+        type: boolean
   repository_dispatch:
     types: [trigger-build]
 
@@ -31,11 +49,42 @@ env:
   SOURCE_DIR: source
 
 jobs:
-  # 门禁：三端构建前的必过检查
+  # 门禁：三端构建前的必过检查（同时归一化平台选择）
   gate:
     name: Gate (contract / no-tauri / typecheck / test)
     runs-on: ubuntu-latest
+    outputs:
+      build_windows: ${{ steps.platforms.outputs.build_windows }}
+      build_macos: ${{ steps.platforms.outputs.build_macos }}
+      build_linux: ${{ steps.platforms.outputs.build_linux }}
     steps:
+      - name: Resolve selected platforms
+        id: platforms
+        shell: bash
+        env:
+          IN_WINDOWS: ${{ inputs.build_windows }}
+          IN_MACOS: ${{ inputs.build_macos }}
+          IN_LINUX: ${{ inputs.build_linux }}
+        run: |
+          # 空值（repository_dispatch 无 inputs / 旧调用方）一律按 true 兜底
+          norm() {
+            case "${1:-true}" in
+              true|True|TRUE|1|yes) echo true ;;
+              *) echo false ;;
+            esac
+          }
+          WIN="$(norm "$IN_WINDOWS")"
+          MAC="$(norm "$IN_MACOS")"
+          LIN="$(norm "$IN_LINUX")"
+          echo "平台选择：Windows=$WIN / macOS=$MAC / Linux=$LIN"
+          echo "build_windows=$WIN" >> "$GITHUB_OUTPUT"
+          echo "build_macos=$MAC" >> "$GITHUB_OUTPUT"
+          echo "build_linux=$LIN" >> "$GITHUB_OUTPUT"
+          if [ "$WIN" != true ] && [ "$MAC" != true ] && [ "$LIN" != true ]; then
+            echo "❌ 未勾选任何构建平台：请至少选择 Windows / macOS / Linux 之一"
+            exit 1
+          fi
+
       - name: Clone source repository and checkout target tag
         id: clone-tag
         shell: bash
@@ -126,9 +175,12 @@ jobs:
         run: pnpm run test:mobile
 
   # 第一步：Windows x64
+  # 条件口径：gate 必须成功且勾选；后续平台在「前一平台成功或被跳过」时继续，
+  # 前一平台失败则阻断（保留原串行语义，避免 latest*.yml 竞态）。
   windows:
     name: Windows x64
     needs: gate
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.build_windows == 'true' }}
     uses: ./.github/workflows/build-windows.yml
     with:
       tag: ${{ inputs.tag }}
@@ -137,7 +189,8 @@ jobs:
   # 第二步：macOS arm64（仅 Apple Silicon，不构建 Intel x64）
   macos-arm64:
     name: macOS ARM64
-    needs: windows
+    needs: [gate, windows]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.build_macos == 'true' && (needs.windows.result == 'success' || needs.windows.result == 'skipped') }}
     uses: ./.github/workflows/build-macos-arm64.yml
     with:
       tag: ${{ inputs.tag }}
@@ -146,7 +199,8 @@ jobs:
   # 第三步：Linux x64（本次新增正式交付）
   linux:
     name: Linux x64
-    needs: macos-arm64
+    needs: [gate, macos-arm64]
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.build_linux == 'true' && (needs.macos-arm64.result == 'success' || needs.macos-arm64.result == 'skipped') }}
     uses: ./.github/workflows/build-linux.yml
     with:
       tag: ${{ inputs.tag }}
