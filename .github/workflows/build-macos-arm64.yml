@@ -3,6 +3,10 @@ name: build macos arm64 (Electron + notarize)
 # macOS arm64（Apple Silicon）构建：dmg + zip，Developer ID 签名 + notarize 公证。
 # 平台矩阵只支持 macOS arm64，不构建 Intel x64（旧 macos_x64.yml 已移除）。
 # 由 build-all.yml 串行调用（Windows x64 -> macOS arm64 -> Linux x64），也可单独手动触发。
+#
+# 运行器可选（runner 输入）：
+#   github-hosted（默认）= GitHub 托管 macos-15；容量紧张时会排队超时被取消
+#   self-hosted          = 本机自托管 Mac（标准标签 self-hosted / macOS / ARM64，见仓库 Settings → Actions → Runners）
 
 on:
   workflow_dispatch:
@@ -12,6 +16,14 @@ on:
         required: false
         default: ''
         type: string
+      runner:
+        description: 'macOS 运行器：github-hosted=GitHub 托管 macos-15；self-hosted=本机自托管 Mac'
+        required: false
+        default: 'github-hosted'
+        type: choice
+        options:
+          - github-hosted
+          - self-hosted
   repository_dispatch:
     types: [trigger-build]
   workflow_call:
@@ -20,6 +32,11 @@ on:
         description: 'Git tag'
         required: false
         default: ''
+        type: string
+      runner:
+        description: 'macOS 运行器：github-hosted（默认）| self-hosted'
+        required: false
+        default: 'github-hosted'
         type: string
 
 permissions:
@@ -35,7 +52,9 @@ env:
 jobs:
   build-macos-arm64:
     name: Build macOS ARM64
-    runs-on: macos-15
+    # self-hosted 走本机 Mac 的默认标签（self-hosted / macOS / ARM64）；注意三元写法用 && / ||，
+    # 表达式里数组为真值，fromJSON 返回数组供 runs-on 使用
+    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","macOS","ARM64"]') || 'macos-15' }}
 
     steps:
       - name: Clone source repository and checkout target tag
@@ -55,6 +74,8 @@ jobs:
           REPO="${REPO#http://}"
           REPO_URL="https://${{ secrets.COWORK_GIT_REPOSITORY_USER }}:${{ secrets.COWORK_GIT_REPOSITORY_PASSWORD }}@${REPO}"
 
+          # 自托管 runner 的 _work 目录会在多轮构建间保留，先清掉上次的 source 否则 clone 会失败
+          rm -rf source
           git clone "$REPO_URL" source
           cd source
 
@@ -273,7 +294,18 @@ jobs:
 
       # ===================== 七牛云上传 =====================
       - name: Install qshell
-        run: brew install qshell
+        shell: bash
+        run: |
+          # 自托管机若经 LaunchAgent（svc.sh）启动，PATH 可能不含 Homebrew；补上再从 PATH 找 qshell
+          if [ -d /opt/homebrew/bin ]; then echo "/opt/homebrew/bin" >> "$GITHUB_PATH"; fi
+          if [ -d /usr/local/bin ]; then echo "/usr/local/bin" >> "$GITHUB_PATH"; fi
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          # 自托管机上可能已装 qshell（或本机无 Homebrew），已装则直接复用
+          if command -v qshell >/dev/null 2>&1; then
+            echo "qshell 已安装：$(command -v qshell)"
+          else
+            brew install qshell
+          fi
 
       - name: Upload macOS artifacts to Qiniu
         working-directory: ${{ env.SOURCE_DIR }}

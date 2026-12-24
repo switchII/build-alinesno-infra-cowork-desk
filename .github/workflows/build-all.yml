@@ -13,6 +13,8 @@ name: Build All Platforms (Electron)
 # 平台开关：workflow_dispatch 没有多选组，用三个 boolean 复选框替代；
 #   repository_dispatch 不传 inputs 时按「全选」兜底，保持原有行为。
 #   若某个平台 runner 不可用（如 macOS runner 额度不足），取消勾选即可跳过后面的串行构建。
+# macOS 运行器：macos_runner 可选 github-hosted（默认，GitHub 托管 macos-15）
+#   或 self-hosted（本机自托管 Mac，标签 self-hosted / macOS / ARM64），透传给 build-macos-arm64.yml。
 
 on:
   workflow_dispatch:
@@ -37,6 +39,14 @@ on:
         required: false
         default: true
         type: boolean
+      macos_runner:
+        description: 'macOS 运行器：github-hosted=GitHub 托管 macos-15；self-hosted=本机自托管 Mac'
+        required: false
+        default: 'github-hosted'
+        type: choice
+        options:
+          - github-hosted
+          - self-hosted
   repository_dispatch:
     types: [trigger-build]
 
@@ -194,6 +204,8 @@ jobs:
     uses: ./.github/workflows/build-macos-arm64.yml
     with:
       tag: ${{ inputs.tag }}
+      # 空值（repository_dispatch 无 inputs）回落 github-hosted
+      runner: ${{ inputs.macos_runner || 'github-hosted' }}
     secrets: inherit
 
   # 第三步：Linux x64（本次新增正式交付）
