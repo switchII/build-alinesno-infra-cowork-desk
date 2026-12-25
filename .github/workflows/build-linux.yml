@@ -193,7 +193,9 @@ jobs:
         working-directory: ${{ env.SOURCE_DIR }}
         shell: bash
         run: |
-          qshell account "${{ secrets.QINIU_ACCESS_KEY }}" "${{ secrets.QINIU_SECRET_KEY }}" "github-action"
+          # -w 覆盖写入：重复构建（尤其自托管 runner 保留 ~/.qshell）时同名用户 github-action 已存在，
+          # 不带 -w 会报 "Account Name: github-action already exist in local db"
+          qshell account -w "${{ secrets.QINIU_ACCESS_KEY }}" "${{ secrets.QINIU_SECRET_KEY }}" "github-action"
           shopt -s nullglob
           for f in release/Cowork-${VERSION}-Linux-x64.AppImage release/Cowork-${VERSION}-Linux-x64.deb release/latest-linux.yml release/*.blockmap; do
             SAVE_NAME="aip-cowork-releases/$(basename "$f")"
